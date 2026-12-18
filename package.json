@@ -1,1 +1,13 @@
-
+{
+  "name": "kunjappan-bot",
+  "version": "1.0.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node kunjappan_bot.mjs"
+  },
+  "dependencies": {
+    "msedge-tts": "latest"
+  }
+}
