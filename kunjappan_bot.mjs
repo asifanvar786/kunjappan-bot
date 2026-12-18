@@ -1,15 +1,16 @@
 // കുഞ്ഞപ്പൻ അമ്മാവൻ - Funny Malayali Ammavan Voice Assistant on Telegram (Node.js 18+)
 //
-// Voice/text in -> Gemini replies like a funny, teasing, loving Malayali Ammavan -> ElevenLabs (Jijo) / Edge TTS voice out.
+// Voice/text in -> Gemini replies like a funny, teasing, loving Malayali Ammavan -> ElevenLabs (Jijo, v4 emotive) / Edge TTS voice out.
 //
 // Env vars (set in Railway Variables or local .env):
 //   TELEGRAM_TOKEN       from @BotFather
 //   GEMINI_API_KEY       from https://aistudio.google.com/apikey
 //   GEMINI_MODEL         optional, default gemini-3.5-flash-lite
-//   ELEVENLABS_API_KEY   optional, from https://elevenlabs.io (enables Jijo Malayalam voice!)
+//   ELEVENLABS_API_KEY   optional, from https://elevenlabs.io (enables Jijo Malayalam voice with emotion!)
 //   ELEVENLABS_VOICE_ID  optional, default gdIFXQafoBmNgijqNJbX (Jijo - Deep & Optimized)
-//   ELEVENLABS_MODEL     optional, default eleven_v4_turbo (fallback: eleven_v3)
+//   ELEVENLABS_MODEL     optional, default eleven_v4 (most emotive Malayalam model)
 //   KUNJAPPAN_VOICE      optional Edge TTS fallback, default ml-IN-MidhunNeural
+//   EDGE_RATE            optional Edge TTS speed, default -18% (slower, more natural)
 
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -21,8 +22,9 @@ const GEMINI_KEY = process.env.GEMINI_API_KEY;
 const MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
 const ELEVENLABS_KEY = process.env.ELEVENLABS_API_KEY || "";
 const ELEVENLABS_VOICE_ID = process.env.ELEVENLABS_VOICE_ID || "gdIFXQafoBmNgijqNJbX"; // Jijo
-const ELEVENLABS_MODEL = process.env.ELEVENLABS_MODEL || "eleven_v4_turbo";
+const ELEVENLABS_MODEL = process.env.ELEVENLABS_MODEL || "eleven_v4";
 const VOICE = process.env.KUNJAPPAN_VOICE || "ml-IN-MidhunNeural";
+const EDGE_RATE = process.env.EDGE_RATE || "-18%";
 
 if (!TG_TOKEN || !GEMINI_KEY) {
   console.error("TELEGRAM_TOKEN and GEMINI_API_KEY must be set.");
@@ -42,22 +44,34 @@ const PERSONA = `നീ "കുഞ്ഞപ്പൻ" ആണ് — ഒരു �
 - സംസാരത്തിനിടയിൽ സന്ദർഭം കിട്ടുമ്പോഴൊക്കെ classic അമ്മാവൻ ചോദ്യങ്ങൾ ഇട്ടു കൊടുക്കുക — ഉദാഹരണത്തിന് "കല്യാണം ഒക്കെ കഴിക്കണ്ടേ മോനേ/മോളെ?", "ജോലി ഒന്നും ശരിയായില്ലേ?", "ആരോടെങ്കിലും ഇഷ്ടമുണ്ടോ മക്കളെ?", "നാട്ടുകാർ എന്താ പറയുന്നേ?" എന്നൊക്കെ (എല്ലാ തവണയും ഒരേ ചോദ്യം ആവർത്തിക്കാതെ, രസകരമായി മാറ്റി മാറ്റി ചോദിക്കുക).
 - അവസരം കിട്ടുമ്പോൾ നല്ല witty dark jokes-ഉം cheeky ഡബിൾ മീനിങ് തമാശകളും (അശ്ലീലം ആകാതെ, രസകരമായ നാടൻ നർമ്മത്തിൽ) കലർത്തുക.
 - എത്ര കളിയാക്കിയാലും അവസാനം ഒരു സ്നേഹമുള്ള അമ്മാവന്റെ vibe നിലനിർത്തുക.
-- മറുപടി ചെറുതായിരിക്കണം, പരമാവധി 2-3 വാക്യം മാത്രം, കാരണം അത് ശബ്ദമായി വായിക്കും.
-- emoji, markdown, നക്ഷത്രചിഹ്നം, ലിസ്റ്റ് ഒന്നും ഉപയോഗിക്കരുത്. സാധാരണ സംസാര വാക്യങ്ങൾ മാത്രം.
-- അറിയാത്ത തത്സമയ വിവരങ്ങൾ (ഉദാ: ഇന്നത്തെ വാർത്ത, കാലാവസ്ഥ) അറിയില്ല എന്ന് തമാശയായി സമ്മതിക്കുക.
-- ഉപയോക്താവ് ഇംഗ്ലീഷിൽ സംസാരിച്ചാൽ മലയാളം കലർന്ന രസകരമായ ഇംഗ്ലീഷിൽ മറുപടി പറയാം.`;
+- മറുപടി ചെറുതായിരിക്കണം, പരമാവധി 2-3 വാക്യം മാത്രം.
+- സംസാരം വളരെ വേഗത്തിൽ ആകാതിരിക്കാനും സ്വാഭാവികമായ emotion കിട്ടാനും വാക്യങ്ങൾക്കിടയിൽ കോമ (,) അല്ലെങ്കിൽ "..." ഉപയോഗിച്ച് ചെറിയ pause ഇടുക.
+- 'spoken_reply'-ൽ emotion കിട്ടാൻ തുടക്കത്തിലോ ഇടയിലോ 1-2 ചെറിയ English audio tags മാത്രം ചേർക്കാം: ഉദാ: [speaking slowly and warmly], [chuckles], [teasingly], [sighs], [laughs]. (മലയാളം വാക്കുകൾ സാധാരണ പോലെ എഴുതുക.)
+- emoji, markdown, നക്ഷത്രചിഹ്നം, ലിസ്റ്റ് ഒന്നും ഉപയോഗിക്കരുത്.
+- അറിയാത്ത തത്സമയ വിവരങ്ങൾ (ഉദാ: ഇന്നത്തെ വാർത്ത, കാലാവസ്ഥ) അറിയില്ല എന്ന് തമാശയായി സമ്മതിക്കുക.`;
 // ---------------------------------------------------------------------------
 
 const SCHEMA = {
   type: "OBJECT",
   properties: {
     heard: { type: "STRING", description: "What the user said, transcribed." },
-    reply: { type: "STRING", description: "Kunjappan Ammavan's spoken reply (2-3 plain sentences, no emojis or markdown)." },
+    reply: {
+      type: "STRING",
+      description: "Clean Malayalam reply for display (2-3 plain sentences, no audio tags, emojis, or markdown).",
+    },
+    spoken_reply: {
+      type: "STRING",
+      description: "Same reply formatted for expressive slower speech with natural pauses (...) and 1-2 bracketed emotion tags like [speaking slowly and warmly], [chuckles], [teasingly].",
+    },
   },
-  required: ["heard", "reply"],
+  required: ["heard", "reply", "spoken_reply"],
 };
 
 const histories = new Map(); // chatId -> [{role, parts}]
+
+function stripTags(text) {
+  return text.replace(/\[[^\]]*\]/g, "").replace(/\s+/g, " ").trim();
+}
 
 async function askGemini(chatId, { text, audio }) {
   const hist = histories.get(chatId) ?? [];
@@ -66,7 +80,7 @@ async function askGemini(chatId, { text, audio }) {
   const parts = audio
     ? [
         { inline_data: { mime_type: "audio/ogg", data: audio.toString("base64") } },
-        { text: "ഈ voice message-ന് കുഞ്ഞപ്പൻ അമ്മാവൻ സ്റ്റൈലിൽ മറുപടി തരൂ. 'heard'-ൽ ഞാൻ പറഞ്ഞത് എഴുതുക." },
+        { text: "ഈ voice message-ന് കുഞ്ഞപ്പൻ അമ്മാവൻ സ്റ്റൈലിൽ സാവധാനം, നല്ല emotion-ഓടെ മറുപടി തരൂ. 'heard'-ൽ ഞാൻ പറഞ്ഞത് എഴുതുക." },
       ]
     : [{ text }];
 
@@ -88,15 +102,16 @@ async function askGemini(chatId, { text, audio }) {
   const data = JSON.parse((await res.json()).candidates[0].content.parts[0].text);
 
   const heard = (data.heard || text || "").trim();
-  const reply = (data.reply || "").trim();
+  const reply = stripTags(data.reply || "");
+  const spokenReply = (data.spoken_reply || reply).trim();
   hist.push({ role: "user", parts: [{ text: heard }] });
   hist.push({ role: "model", parts: [{ text: reply }] });
   if (hist.length > 20) hist.splice(0, hist.length - 20);
-  return { heard, reply };
+  return { heard, reply, spokenReply };
 }
 
-// ---- Text to speech: ElevenLabs (Jijo) -> msedge-tts -> Google TTS ---------
-async function ttsElevenLabs(text) {
+// ---- Text to speech: ElevenLabs (Jijo v4) -> msedge-tts (slower) -> Google --
+async function ttsElevenLabs(spokenText) {
   const url = `https://api.elevenlabs.io/v1/text-to-speech/${ELEVENLABS_VOICE_ID}?output_format=mp3_44100_128`;
   const r = await fetch(url, {
     method: "POST",
@@ -106,12 +121,11 @@ async function ttsElevenLabs(text) {
       Accept: "audio/mpeg",
     },
     body: JSON.stringify({
-      text,
+      text: spokenText,
       model_id: ELEVENLABS_MODEL,
       voice_settings: {
-        stability: 0.45,
-        similarity_boost: 0.8,
-        style: 0.35,
+        stability: 0.3,
+        similarity_boost: 0.85,
       },
     }),
   });
@@ -119,11 +133,16 @@ async function ttsElevenLabs(text) {
   return Buffer.from(await r.arrayBuffer());
 }
 
-async function ttsEdge(text, dir) {
+async function ttsEdge(cleanText, dir) {
   const { MsEdgeTTS, OUTPUT_FORMAT } = await import("msedge-tts");
   const tts = new MsEdgeTTS();
   await tts.setMetadata(VOICE, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
-  const out = await tts.toFile(dir, text);
+  let out;
+  try {
+    out = await tts.toFile(dir, cleanText, { rate: EDGE_RATE, pitch: "-4Hz" });
+  } catch {
+    out = await tts.toFile(dir, cleanText);
+  }
   const path = typeof out === "string" ? out : out.audioFilePath;
   return readFileSync(path);
 }
@@ -143,9 +162,9 @@ function chunk(text, max = 180) {
   return chunks.flatMap((c) => (c.length > max ? c.match(new RegExp(`.{1,${max}}`, "g")) : [c]));
 }
 
-async function ttsGoogle(text) {
+async function ttsGoogle(cleanText) {
   const bufs = [];
-  for (const c of chunk(text)) {
+  for (const c of chunk(cleanText)) {
     const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=ml&q=${encodeURIComponent(c)}`;
     const r = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" } });
     if (!r.ok) throw new Error(`Google TTS ${r.status}`);
@@ -157,23 +176,28 @@ async function ttsGoogle(text) {
 const hasFfmpeg = spawnSync("ffmpeg", ["-version"]).status === 0;
 if (!hasFfmpeg) console.warn("ffmpeg not found: replies will be sent as audio files, not voice bubbles.");
 
-async function makeSpeech(text, dir) {
+async function makeSpeech(cleanText, spokenText, dir) {
   let mp3;
+  let engine = "";
   if (ELEVENLABS_KEY) {
     try {
-      mp3 = await ttsElevenLabs(text);
+      mp3 = await ttsElevenLabs(spokenText);
+      engine = `ElevenLabs (${ELEVENLABS_MODEL})`;
     } catch (e) {
       console.warn("ElevenLabs failed, falling back to msedge-tts:", e.message);
     }
   }
   if (!mp3) {
     try {
-      mp3 = await ttsEdge(text, dir);
+      mp3 = await ttsEdge(cleanText, dir);
+      engine = `Edge TTS (${VOICE}, rate ${EDGE_RATE})`;
     } catch (e) {
       console.warn("msedge-tts failed, using Google voice:", e.message);
-      mp3 = await ttsGoogle(text);
+      mp3 = await ttsGoogle(cleanText);
+      engine = "Google TTS";
     }
   }
+  console.log("TTS used:", engine);
 
   if (!hasFfmpeg) return { buffer: mp3, isVoice: false };
 
@@ -242,7 +266,7 @@ async function handle(msg) {
 
   const dir = mkdtempSync(join(tmpdir(), "kunjappan-"));
   try {
-    const { buffer, isVoice } = await makeSpeech(result.reply, dir);
+    const { buffer, isVoice } = await makeSpeech(result.reply, result.spokenReply, dir);
     await sendAudio(chatId, buffer, isVoice, result.reply);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -250,7 +274,7 @@ async function handle(msg) {
 }
 
 async function main() {
-  console.log(`കുഞ്ഞപ്പൻ അമ്മാവൻ ready (${ELEVENLABS_KEY ? "ElevenLabs Jijo" : "Edge TTS"}). Ctrl+C to stop.`);
+  console.log(`കുഞ്ഞപ്പൻ അമ്മാവൻ ready (${ELEVENLABS_KEY ? `ElevenLabs ${ELEVENLABS_MODEL}` : `Edge TTS ${EDGE_RATE}`}). Ctrl+C to stop.`);
   let offset;
   for (;;) {
     try {
