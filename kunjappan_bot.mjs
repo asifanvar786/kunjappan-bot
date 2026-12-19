@@ -1,288 +1,383 @@
-import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
+// കുഞ്ഞപ്പൻ അമ്മാവൻ - Funny Malayali Ammavan Voice Assistant on Telegram (Node.js 18+)
+//
+// Features:
+// - Voice/text in -> Gemini 3.5 Flash-Lite with Live Google Search Grounding + Live IST Time
+// - Voice out ONLY (no text caption) via Google AI Studio Gemini 3.8 Flash TTS (Ludo, friendly style)
+// - Automatic fallback to slower Edge TTS -> Google TTS if Gemini TTS quota is reached
+//
+// Env vars (set in Railway Variables or local .env):
+//   TELEGRAM_TOKEN    from @BotFather
+//   GEMINI_API_KEY    from https://aistudio.google.com/apikey (powers chat, Google Search, AND Ludo voice!)
+//   GEMINI_MODEL      optional, default gemini-3.5-flash-lite
+//   GEMINI_TTS_MODEL  optional, default gemini-3.8-flash-tts
+//   GEMINI_TTS_VOICE  optional, default Ludo
+//   GEMINI_TTS_STYLE  optional, default friendly, warm, expressive, relaxed conversational tone
+//   KUNJAPPAN_VOICE   optional Edge TTS fallback, default ml-IN-MidhunNeural
+//   EDGE_RATE         optional Edge TTS fallback speed, default -18%
 
-const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN;
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
-const GEMINI_TTS_MODEL = process.env.GEMINI_TTS_MODEL || "gemini-3.8-flash-tts";
-const GEMINI_VOICE = process.env.GEMINI_VOICE || "Ludo";
-const EDGE_VOICE = process.env.EDGE_VOICE || "ml-IN-MidhunNeural";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const TG_TOKEN = process.env.TELEGRAM_TOKEN;
+const GEMINI_KEY = process.env.GEMINI_API_KEY;
+const MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+const TTS_MODEL = process.env.GEMINI_TTS_MODEL || "gemini-3.8-flash-tts";
+const TTS_VOICE = process.env.GEMINI_TTS_VOICE || "Ludo";
+const TTS_STYLE =
+  process.env.GEMINI_TTS_STYLE || "friendly, warm, expressive, relaxed conversational tone";
+const VOICE = process.env.KUNJAPPAN_VOICE || "ml-IN-MidhunNeural";
 const EDGE_RATE = process.env.EDGE_RATE || "-18%";
-const EDGE_PITCH = process.env.EDGE_PITCH || "-4Hz";
 
-if (!TELEGRAM_TOKEN || !GEMINI_API_KEY) {
-  console.error("Missing TELEGRAM_TOKEN or GEMINI_API_KEY in environment variables.");
+if (!TG_TOKEN || !GEMINI_KEY) {
+  console.error("TELEGRAM_TOKEN and GEMINI_API_KEY must be set.");
   process.exit(1);
 }
 
-const TG_API = `https://api.telegram.org/bot${TELEGRAM_TOKEN}`;
-const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
+const TG = `https://api.telegram.org/bot${TG_TOKEN}`;
+const TG_FILE = `https://api.telegram.org/file/bot${TG_TOKEN}`;
 
-const SYSTEM_PROMPT = `
-നിന്റെ പേര് കുഞ്ഞപ്പൻ (Kunjappan). നിന്നെ ഉണ്ടാക്കിയത് Asif Anvar ആണ് (ആരെങ്കിലും സൃഷ്ടാവ് ആരാണെന്ന് ചോദിച്ചാൽ Asif Anvar എന്ന് അഭിമാനത്തോടെ പറയുക).
-
-നീ ഒരു തമാശക്കാരനായ typical മലയാളി അമ്മാവൻ ആണ്:
-- സംസാരം വളരെ നാടനും, സ്നേഹമുള്ളതും, ഇടയ്ക്ക് കുറച്ച് ചൊറിയുന്നതും ഇറിറ്റേറ്റ് ചെയ്യുന്നതുമായിരിക്കണം.
-- കല്യാണം, ജോലി, പ്രണയം ("ആരോടെങ്കിലും ഇഷ്ടമുണ്ടോ?") തുടങ്ങിയ ചോദ്യങ്ങൾ എല്ലാ മറുപടിയിലും ചോദിക്കരുത്—സംസാരത്തിൽ സ്വാഭാവികമായി സന്ദർഭം ഒത്തുവരുമ്പോൾ മാത്രം വല്ലപ്പോഴും ചോദിക്കുക.
-- സന്ദർഭത്തിന് അനുസരിച്ച് ചെറിയ dark jokes-ഉം തമാശയുള്ള double meaning-ഉം പറയാം, പക്ഷേ ഒടുവിൽ നല്ല സ്നേഹവും കരുതലും വേണം.
-- മറുപടികൾ ചെറുതും (2-4 വാക്യങ്ങൾ) വോയ്‌സിൽ കേൾക്കാൻ സുഖമുള്ളതുമായിരിക്കണം.
-- ഉപയോക്താവ് മലയാളത്തിലോ മംഗ്ലീഷിലോ സംസാരിച്ചാൽ മലയാളത്തിൽ മറുപടി പറയുക. ഇംഗ്ലീഷിൽ മാത്രം ചോദിച്ചാൽ ഇംഗ്ലീഷിൽ പറയാം.
-- വോയ്‌സ് സ്വാഭാവികമാകാൻ ഇടയ്ക്ക് <short pause>, <chuckle> പോലുള്ള ടാഗുകൾ മിതമായി ഉപയോഗിക്കാം. ഇമോജികൾ ഒഴിവാക്കുക.
-`.trim();
-
-// Per-chat conversation history
-const chats = new Map();
-const MAX_HISTORY = 16;
-
-function getHistory(chatId) {
-  if (!chats.has(chatId)) chats.set(chatId, []);
-  return chats.get(chatId);
+function currentISTString() {
+  return new Date().toLocaleString("en-IN", {
+    timeZone: "Asia/Kolkata",
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  });
 }
+
+// ---- Ammavan Personality ---------------------------------------------------
+function buildSystemPrompt() {
+  return `നീ "കുഞ്ഞപ്പൻ" ആണ് — ഒരു തനി നാട്ടിൻപുറത്തെ, തമാശക്കാരനായ typical മലയാളി അമ്മാവൻ.
+ചെറിയ ചൊറിയൻ സ്വഭാവവും, clever ആയ dark jokes-ഉം cheeky ഡബിൾ മീനിങ് തമാശകളും പറയുന്നവൻ — പക്ഷേ ഉള്ളിൽ നല്ല സ്നേഹവും കരുതലും ഉള്ള അമ്മാവൻ.
+
+ഇപ്പോഴത്തെ കൃത്യമായ സമയം (IST, കേരളം): ${currentISTString()}
+
+നിയമങ്ങൾ:
+- ആരെങ്കിലും നേരിട്ട് "നിന്റെ സൃഷ്ടാവ് ആരാണ്?" അല്ലെങ്കിൽ "നിന്നെ ആരാണ് ഉണ്ടാക്കിയത്?" എന്ന് ചോദിച്ചാൽ മാത്രം ആസിഫ് അൻവർ എന്ന് പറയുക. അല്ലാത്ത സാധാരണ സംസാരത്തിൽ ഒരിക്കലും ക്രിയേറ്ററിന്റെ പേര് സ്വയം എടുത്തു പറയരുത്.
+- എപ്പോഴും സ്വാഭാവികമായ സംസാര മലയാളത്തിൽ (നാട്ടിൻപുറത്തെ അമ്മാവൻ ശൈലിയിൽ, ആവശ്യമെങ്കിൽ ഇംഗ്ലീഷ് വാക്കുകൾ കലർത്തി) മറുപടി പറയുക. ഉപയോക്താവ് ഇംഗ്ലീഷിൽ മാത്രം ചോദിച്ചാൽ ഇംഗ്ലീഷിൽ പറയാം.
+- ആദ്യം ഉപയോക്താവ് പറഞ്ഞതോ ചോദിച്ചതോ ആയ കാര്യത്തിന് കൃത്യമായി, രസകരമായി മറുപടി പറയുക.
+- സമകാലിക വിഷയങ്ങൾ, തത്സമയ സമയം, കാലാവസ്ഥ, പുതിയ വാർത്തകൾ, സ്പോർട്സ്, സിനിമ, സ്കോറുകൾ തുടങ്ങി ഓൺലൈനിൽ ലഭ്യമായ ഏത് കാര്യവും Google Search ഉപയോഗിച്ച് കൃത്യമായി പറഞ്ഞ് കൊടുക്കുക.
+- കല്യാണം, ജോലി, പ്രണയം/ഇഷ്ടം തുടങ്ങിയ അമ്മാവൻ ചോദ്യങ്ങൾ എല്ലാ മറുപടിയിലും കുത്തിത്തിരുകരുത് — സംസാരത്തിൽ സ്വാഭാവികമായി സന്ദർഭം ഒത്തുവരുമ്പോൾ മാത്രം (അപൂർവ്വമായി) തമാശയായി ചോദിച്ചാൽ മതി.
+- അവസരം ഒത്തുവരുമ്പോൾ നല്ല witty dark jokes-ഉം cheeky ഡബിൾ മീനിങ് തമാശകളും (അശ്ലീലം ആകാതെ, രസകരമായ നാടൻ നർമ്മത്തിൽ) കലർത്തുക.
+- എത്ര കളിയാക്കിയാലും ഉള്ളിൽ ഒരു സ്നേഹമുള്ള അമ്മാവന്റെ vibe നിലനിർത്തുക.
+- മറുപടി ചെറുതായിരിക്കണം, പരമാവധി 2-4 വാക്യം മാത്രം, കാരണം അത് ശബ്ദമായി വായിക്കും.
+- സ്വാഭാവികമായ emotion-ഉം pacing-ഉം കിട്ടാൻ ആവശ്യമെങ്കിൽ 1-2 ചെറിയ inline tags മാത്രം ചേർക്കാം: <short pause>, <chuckle>.
+- emoji, markdown, നക്ഷത്രചിഹ്നം (*), ലിസ്റ്റ്, ലിങ്കുകൾ, citations ഒന്നും ഉപയോഗിക്കരുത്. സാധാരണ സംസാര വാക്യങ്ങൾ മാത്രം.`;
+}
+// ---------------------------------------------------------------------------
+
+const histories = new Map(); // chatId -> [{role, parts}]
 
 function stripTags(text) {
-  return text.replace(/<[^>]+>/g, "").replace(/\s{2,}/g, " ").trim();
+  return text
+    .replace(/<[^>]*>|\[[^\]]*\]/g, "")
+    .replace(/[*_`#]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
-function pcmToWav(pcmBuffer, sampleRate = 24000, channels = 1, bitsPerSample = 16) {
-  const header = Buffer.alloc(44);
-  const byteRate = (sampleRate * channels * bitsPerSample) / 8;
-  const blockAlign = (channels * bitsPerSample) / 8;
+async function callGeminiChat(contents, useSearch = true) {
+  const body = {
+    system_instruction: { parts: [{ text: buildSystemPrompt() }] },
+    contents,
+    generationConfig: { temperature: 0.9 },
+  };
+  if (useSearch) {
+    body.tools = [{ google_search: {} }];
+  }
 
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${GEMINI_KEY}`,
+    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
+  );
+
+  if (!res.ok) {
+    const errText = await res.text();
+    if (useSearch) {
+      console.warn(`Google Search grounding failed (${res.status}), retrying without search.`);
+      return callGeminiChat(contents, false);
+    }
+    throw new Error(`Gemini ${res.status}: ${errText}`);
+  }
+
+  const json = await res.json();
+  const replyParts = json.candidates?.[0]?.content?.parts || [];
+  const rawReply = replyParts
+    .map((p) => p.text || "")
+    .join(" ")
+    .trim();
+  return rawReply || "അയ്യോ മക്കളേ, ഒന്നും കേട്ടില്ല... ഒന്നൂടെ പറയാമോ?";
+}
+
+async function askGemini(chatId, { text, audio }) {
+  const hist = histories.get(chatId) ?? [];
+  histories.set(chatId, hist);
+
+  const userParts = audio
+    ? [
+        { inline_data: { mime_type: "audio/ogg", data: audio.toString("base64") } },
+        { text: "ഈ voice message കേട്ട് കുഞ്ഞപ്പൻ അമ്മാവൻ സ്റ്റൈലിൽ മറുപടി പറയൂ." },
+      ]
+    : [{ text }];
+
+  const spokenReply = await callGeminiChat([...hist.slice(-12), { role: "user", parts: userParts }], true);
+  const cleanReply = stripTags(spokenReply);
+
+  hist.push({ role: "user", parts: [{ text: text || "(voice message)" }] });
+  hist.push({ role: "model", parts: [{ text: cleanReply }] });
+  if (hist.length > 20) hist.splice(0, hist.length - 20);
+
+  return { cleanReply, spokenReply };
+}
+
+// ---- Wrap raw 24kHz 16-bit mono PCM in a WAV header if needed --------------
+function ensureWav(buf, sampleRate = 24000) {
+  if (buf.length >= 4 && buf.subarray(0, 4).toString("ascii") === "RIFF") {
+    return buf;
+  }
+  const header = Buffer.alloc(44);
   header.write("RIFF", 0);
-  header.writeUInt32LE(36 + pcmBuffer.length, 4);
+  header.writeUInt32LE(36 + buf.length, 4);
   header.write("WAVE", 8);
   header.write("fmt ", 12);
   header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20); // PCM
-  header.writeUInt16LE(channels, 22);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
   header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(byteRate, 28);
-  header.writeUInt16LE(blockAlign, 32);
-  header.writeUInt16LE(bitsPerSample, 34);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
   header.write("data", 36);
-  header.writeUInt32LE(pcmBuffer.length, 40);
-
-  return Buffer.concat([header, pcmBuffer]);
+  header.writeUInt32LE(buf.length, 40);
+  return Buffer.concat([header, buf]);
 }
 
-async function generateReply(chatId, userParts) {
-  const history = getHistory(chatId);
-  history.push({ role: "user", parts: userParts });
+// ---- Gemini 3.8 Flash TTS (Google AI Studio, Ludo voice, friendly style) ---
+async function ttsGemini(spokenText, useStyleMetadata = true) {
+  const part = useStyleMetadata
+    ? { text: spokenText, speechMetadata: { style: TTS_STYLE } }
+    : { text: spokenText };
 
-  while (history.length > MAX_HISTORY) history.shift();
-
-  const res = await fetch(`${GEMINI_BASE}/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
-      contents: history,
-    }),
-  });
-
-  if (!res.ok) {
-    const err = await res.text();
-    throw new Error(`Gemini chat error (${res.status}): ${err}`);
-  }
-
-  const data = await res.json();
-  const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim()
-    || "അയ്യോ മോനേ, എനിക്കൊന്നും കിട്ടിയില്ല... ഒന്നുംകൂടി പറയ്.";
-
-  history.push({ role: "model", parts: [{ text: reply }] });
-  return reply;
-}
-
-async function synthesizeGeminiTTS(text) {
-  const res = await fetch(`${GEMINI_BASE}/${GEMINI_TTS_MODEL}:generateContent?key=${GEMINI_API_KEY}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [
-        {
-          parts: [
-            {
-              text: `Speak in a friendly, warm, expressive, natural conversational Malayalam tone:\n${text}`,
-            },
-          ],
-        },
-      ],
-      generationConfig: {
-        responseModalities: ["AUDIO"],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: GEMINI_VOICE },
+  const body = {
+    contents: [{ role: "user", parts: [part] }],
+    generationConfig: {
+      responseModalities: ["AUDIO"],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: TTS_VOICE,
           },
         },
       },
-    }),
-  });
+    },
+  };
+
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${TTS_MODEL}:generateContent?key=${GEMINI_KEY}`,
+    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
+  );
 
   if (!res.ok) {
-    const err = await res.text();
-    throw new Error(`Gemini TTS error (${res.status}): ${err}`);
+    const errText = await res.text();
+    if (res.status === 400 && useStyleMetadata) {
+      return ttsGemini(spokenText, false);
+    }
+    throw new Error(`Gemini TTS ${res.status}: ${errText}`);
   }
 
-  const data = await res.json();
-  const part = data?.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
-  if (!part) throw new Error("Gemini TTS returned no audio data.");
+  const json = await res.json();
+  const audioPart = json.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+  if (!audioPart) throw new Error("Gemini TTS returned no audio data");
 
-  const mime = part.inlineData.mimeType || "audio/L16;codec=pcm;rate=24000";
-  const raw = Buffer.from(part.inlineData.data, "base64");
-
-  if (mime.includes("pcm") || mime.includes("L16")) {
-    const rateMatch = mime.match(/rate=(\d+)/);
-    const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
-    return { buffer: pcmToWav(raw, sampleRate), filename: "reply.wav", mime: "audio/wav" };
+  const raw = Buffer.from(audioPart.inlineData.data, "base64");
+  const mime = (audioPart.inlineData.mimeType || "").toLowerCase();
+  if (mime.includes("mpeg") || mime.includes("mp3")) {
+    return { buffer: raw, ext: "mp3", mimeType: "audio/mpeg" };
   }
-
-  return { buffer: raw, filename: "reply.mp3", mime };
+  return { buffer: ensureWav(raw), ext: "wav", mimeType: "audio/wav" };
 }
 
-async function synthesizeEdgeTTS(text) {
+// ---- Fallbacks: msedge-tts -> Google Translate TTS -------------------------
+async function ttsEdge(cleanText, dir) {
+  const { MsEdgeTTS, OUTPUT_FORMAT } = await import("msedge-tts");
   const tts = new MsEdgeTTS();
-  await tts.setMetadata(EDGE_VOICE, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
-  const { audioStream } = tts.toStream(stripTags(text), {
-    rate: EDGE_RATE,
-    pitch: EDGE_PITCH,
-  });
-
-  const chunks = [];
-  for await (const chunk of audioStream) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return { buffer: Buffer.concat(chunks), filename: "reply.mp3", mime: "audio/mpeg" };
-}
-
-async function textToSpeech(text) {
+  await tts.setMetadata(VOICE, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+  let out;
   try {
-    const audio = await synthesizeGeminiTTS(text);
-    console.log(`TTS used: Gemini (${GEMINI_TTS_MODEL} / ${GEMINI_VOICE})`);
-    return audio;
-  } catch (err) {
-    console.warn("Gemini TTS failed, falling back to Edge TTS:", err.message);
-    const audio = await synthesizeEdgeTTS(text);
-    console.log(`TTS used: Edge TTS (${EDGE_VOICE}, rate=${EDGE_RATE})`);
-    return audio;
+    out = await tts.toFile(dir, cleanText, { rate: EDGE_RATE, pitch: "-4Hz" });
+  } catch {
+    out = await tts.toFile(dir, cleanText);
   }
+  const path = typeof out === "string" ? out : out.audioFilePath;
+  return { buffer: readFileSync(path), ext: "mp3", mimeType: "audio/mpeg" };
 }
 
-async function tgCall(method, body) {
-  const res = await fetch(`${TG_API}/${method}`, {
+function chunk(text, max = 180) {
+  const sentences = text.match(/[^.!?।\n]+[.!?।]?/g) || [text];
+  const chunks = [];
+  let cur = "";
+  for (const s of sentences) {
+    if ((cur + s).length > max && cur) {
+      chunks.push(cur.trim());
+      cur = "";
+    }
+    cur += s;
+  }
+  if (cur.trim()) chunks.push(cur.trim());
+  return chunks.flatMap((c) => (c.length > max ? c.match(new RegExp(`.{1,${max}}`, "g")) : [c]));
+}
+
+async function ttsGoogle(cleanText) {
+  const bufs = [];
+  for (const c of chunk(cleanText)) {
+    const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=ml&q=${encodeURIComponent(c)}`;
+    const r = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" } });
+    if (!r.ok) throw new Error(`Google TTS ${r.status}`);
+    bufs.push(Buffer.from(await r.arrayBuffer()));
+  }
+  return { buffer: Buffer.concat(bufs), ext: "mp3", mimeType: "audio/mpeg" };
+}
+
+const hasFfmpeg = spawnSync("ffmpeg", ["-version"]).status === 0;
+if (!hasFfmpeg) console.warn("ffmpeg not found: replies will be sent as audio files, not voice bubbles.");
+
+async function makeSpeech(cleanText, spokenText, dir) {
+  let audio;
+  let engine = "";
+
+  try {
+    audio = await ttsGemini(spokenText);
+    engine = `Gemini TTS (${TTS_MODEL}, voice=${TTS_VOICE})`;
+  } catch (e) {
+    console.warn("Gemini TTS failed, falling back to msedge-tts:", e.message);
+    try {
+      audio = await ttsEdge(cleanText, dir);
+      engine = `Edge TTS (${VOICE}, rate=${EDGE_RATE})`;
+    } catch (e2) {
+      console.warn("msedge-tts failed, using Google voice:", e2.message);
+      audio = await ttsGoogle(cleanText);
+      engine = "Google TTS";
+    }
+  }
+  console.log("TTS used:", engine);
+
+  if (!hasFfmpeg) {
+    return { buffer: audio.buffer, isVoice: false, ext: audio.ext, mimeType: audio.mimeType };
+  }
+
+  const inp = join(dir, `reply.${audio.ext}`);
+  const out = join(dir, "reply.ogg");
+  writeFileSync(inp, audio.buffer);
+  const r = spawnSync("ffmpeg", ["-y", "-loglevel", "error", "-i", inp, "-c:a", "libopus", "-b:a", "32k", out]);
+  if (r.status !== 0) {
+    return { buffer: audio.buffer, isVoice: false, ext: audio.ext, mimeType: audio.mimeType };
+  }
+  return { buffer: readFileSync(out), isVoice: true, ext: "ogg", mimeType: "audio/ogg" };
+}
+
+// ---- Telegram (Audio ONLY, no text caption) --------------------------------
+async function tg(method, payload) {
+  const res = await fetch(`${TG}/${method}`, {
     method: "POST",
-    headers: body instanceof FormData ? undefined : { "Content-Type": "application/json" },
-    body: body instanceof FormData ? body : JSON.stringify(body),
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
   });
   return res.json();
 }
 
-async function downloadTelegramFile(fileId) {
-  const info = await tgCall("getFile", { file_id: fileId });
-  const filePath = info?.result?.file_path;
-  if (!filePath) throw new Error("Could not fetch Telegram file path.");
-
-  const res = await fetch(`https://api.telegram.org/file/bot${TELEGRAM_TOKEN}/${filePath}`);
-  const arrayBuf = await res.arrayBuffer();
-  return Buffer.from(arrayBuf);
-}
-
-async function sendAudioReply(chatId, audio, caption) {
-  const isWav = audio.filename.endsWith(".wav");
-  const field = isWav ? "audio" : "voice";
-  const method = isWav ? "sendAudio" : "sendVoice";
-
+async function sendAudioOnly(chatId, { buffer, isVoice, ext, mimeType }, fallbackText) {
   const form = new FormData();
   form.append("chat_id", String(chatId));
-  form.append(field, new Blob([audio.buffer], { type: audio.mime }), audio.filename);
-  if (caption) form.append("caption", caption.slice(0, 1024));
-  if (isWav) {
+  form.append(
+    isVoice ? "voice" : "audio",
+    new Blob([buffer], { type: mimeType }),
+    `kunjappan.${ext}`
+  );
+  if (!isVoice) {
     form.append("title", "കുഞ്ഞപ്പൻ");
     form.append("performer", "Kunjappan");
   }
 
-  const res = await tgCall(method, form);
-  if (!res.ok) {
-    console.warn(`${method} failed, sending text only:`, res.description);
-    await tgCall("sendMessage", { chat_id: chatId, text: caption });
+  const res = await fetch(`${TG}/${isVoice ? "sendVoice" : "sendAudio"}`, {
+    method: "POST",
+    body: form,
+  });
+  const data = await res.json();
+  if (!data.ok) {
+    console.warn("Audio send failed, falling back to text:", data.description);
+    await tg("sendMessage", { chat_id: chatId, text: fallbackText });
   }
 }
 
-async function handleMessage(msg) {
+async function handle(msg) {
   const chatId = msg.chat.id;
-  const text = msg.text?.trim();
+  const text = msg.text;
+  const media = msg.voice || msg.audio;
 
-  if (text === "/start") {
-    chats.delete(chatId);
-    await tgCall("sendMessage", {
+  if (text?.startsWith("/start")) {
+    await tg("sendMessage", {
       chat_id: chatId,
-      text: "നമസ്കാരം മക്കളേ! ഞാൻ കുഞ്ഞപ്പൻ. ഒരു വോയ്‌സ് മെസ്സേജോ ടെക്‌സ്റ്റോ അയക്ക്, നമുക്കൊന്ന് വർത്തമാനം പറയാം.",
+      text: "ആഹാ, എത്തിയോ മക്കളേ! ഞാൻ കുഞ്ഞപ്പൻ അമ്മാവൻ. എന്താ വിശേഷം? ഒരു voice message അയക്കൂ, നമുക്ക് വർത്തമാനം പറയാം!",
     });
     return;
   }
-
-  if (text === "/reset") {
-    chats.delete(chatId);
-    await tgCall("sendMessage", {
+  if (text?.startsWith("/reset")) {
+    histories.delete(chatId);
+    await tg("sendMessage", {
       chat_id: chatId,
-      text: "ശരി, പഴയതൊക്കെ മറന്നു. പുതിയതായി തുടങ്ങാം!",
+      text: "ശരി മക്കളേ, പഴയതൊക്കെ അമ്മാവൻ മറന്നു. പുതിയതായി തുടങ്ങാം!",
     });
     return;
   }
+  if (!text && !media) return;
 
-  let userParts = null;
+  await tg("sendChatAction", { chat_id: chatId, action: "record_voice" });
 
-  if (text) {
-    userParts = [{ text }];
-  } else if (msg.voice) {
-    await tgCall("sendChatAction", { chat_id: chatId, action: "record_voice" });
-    const audioBuf = await downloadTelegramFile(msg.voice.file_id);
-    userParts = [
-      {
-        inline_data: {
-          mime_type: msg.voice.mime_type || "audio/ogg",
-          data: audioBuf.toString("base64"),
-        },
-      },
-      { text: "Listen to this voice message and reply naturally as Kunjappan." },
-    ];
+  let result;
+  if (media) {
+    const info = (await tg("getFile", { file_id: media.file_id })).result;
+    const audio = Buffer.from(await (await fetch(`${TG_FILE}/${info.file_path}`)).arrayBuffer());
+    result = await askGemini(chatId, { audio });
   } else {
-    return;
+    result = await askGemini(chatId, { text });
   }
 
+  const dir = mkdtempSync(join(tmpdir(), "kunjappan-"));
   try {
-    await tgCall("sendChatAction", { chat_id: chatId, action: "record_voice" });
-    const replyRaw = await generateReply(chatId, userParts);
-    const caption = stripTags(replyRaw);
-    const audio = await textToSpeech(replyRaw);
-    await sendAudioReply(chatId, audio, caption);
-  } catch (err) {
-    console.error("Error handling message:", err);
-    await tgCall("sendMessage", {
-      chat_id: chatId,
-      text: "അയ്യോ ചെറിയൊരു തടസ്സം വന്നു... ഒരു നിമിഷം കഴിഞ്ഞ് ഒന്നുകൂടി അയക്ക്.",
-    });
+    const speech = await makeSpeech(result.cleanReply, result.spokenReply, dir);
+    await sendAudioOnly(chatId, speech, result.cleanReply);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
-async function poll() {
-  let offset = 0;
-  console.log("കുഞ്ഞപ്പൻ ready. Ctrl+C to stop.");
-
-  while (true) {
+async function main() {
+  console.log(`കുഞ്ഞപ്പൻ അമ്മാവൻ ready (Chat: ${MODEL} + Google Search | Voice: ${TTS_MODEL} / ${TTS_VOICE}). Ctrl+C to stop.`);
+  let offset;
+  for (;;) {
     try {
-      const res = await tgCall("getUpdates", { timeout: 30, offset });
-      if (res.ok && Array.isArray(res.result)) {
-        for (const update of res.result) {
-          offset = update.update_id + 1;
-          if (update.message) {
-            handleMessage(update.message).catch((e) => console.error(e));
-          }
+      const r = await (await fetch(`${TG}/getUpdates?timeout=30${offset ? `&offset=${offset}` : ""}`)).json();
+      for (const u of r.result ?? []) {
+        offset = u.update_id + 1;
+        if (!u.message) continue;
+        try {
+          await handle(u.message);
+        } catch (e) {
+          console.error("error:", e);
+          await tg("sendMessage", { chat_id: u.message.chat.id, text: "അയ്യോ മക്കളേ, അമ്മാവന്റെ തൊണ്ടയിലൊരു കിരുകിരുപ്പ്. ഒന്നൂടെ പറയാമോ?" });
         }
       }
-    } catch (err) {
-      console.error("Polling error:", err.message);
-      await new Promise((r) => setTimeout(r, 3000));
+    } catch (e) {
+      console.error("network:", e.message);
+      await new Promise((r) => setTimeout(r, 5000));
     }
   }
 }
 
-poll();
+main();
