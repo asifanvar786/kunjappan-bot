@@ -193,7 +193,7 @@ async function sendAudioReply(chatId, audio, caption) {
   const form = new FormData();
   form.append("chat_id", String(chatId));
   form.append(field, new Blob([audio.buffer], { type: audio.mime }), audio.filename);
-  );
+  if (caption) form.append("caption", caption.slice(0, 1024));
   if (isWav) {
     form.append("title", "കുഞ്ഞപ്പൻ");
     form.append("performer", "Kunjappan");
