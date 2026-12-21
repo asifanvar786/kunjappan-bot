@@ -4,6 +4,7 @@
 // - Voice/text in -> Gemini 3.5 Flash-Lite with Live Google Search Grounding + Live IST Time
 // - Voice out ONLY (no text caption) via Google AI Studio Gemini 3.8 Flash TTS (Ludo, friendly style)
 // - Automatic fallback to slower Edge TTS -> Google TTS if Gemini TTS quota is reached
+// - /stats (or /stat) live usage tracker + /myid command
 //
 // Env vars (set in Railway Variables or local .env):
 //   TELEGRAM_TOKEN    from @BotFather
@@ -14,6 +15,7 @@
 //   GEMINI_TTS_STYLE  optional, default friendly, warm, expressive, relaxed conversational tone
 //   KUNJAPPAN_VOICE   optional Edge TTS fallback, default ml-IN-MidhunNeural
 //   EDGE_RATE         optional Edge TTS fallback speed, default -18%
+//   ADMIN_CHAT_ID     optional, your Telegram chat ID (from /myid) to restrict /stats to you only
 
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -29,6 +31,7 @@ const TTS_STYLE =
   process.env.GEMINI_TTS_STYLE || "friendly, warm, expressive, relaxed conversational tone";
 const VOICE = process.env.KUNJAPPAN_VOICE || "ml-IN-MidhunNeural";
 const EDGE_RATE = process.env.EDGE_RATE || "-18%";
+const ADMIN_CHAT_ID = (process.env.ADMIN_CHAT_ID || "").trim();
 
 if (!TG_TOKEN || !GEMINI_KEY) {
   console.error("TELEGRAM_TOKEN and GEMINI_API_KEY must be set.");
@@ -49,6 +52,36 @@ function currentISTString() {
     minute: "2-digit",
     hour12: true,
   });
+}
+
+function todayIST() {
+  return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+}
+
+// ---- Live Usage Stats (in-memory, daily counters reset midnight IST) -------
+const stats = {
+  startedAt: currentISTString(),
+  currentDate: todayIST(),
+  allUsers: new Set(),
+  todayUsers: new Set(),
+  totalMessages: 0,
+  todayMessages: 0,
+};
+
+function recordActivity(chatId, countMessage = true) {
+  const today = todayIST();
+  if (stats.currentDate !== today) {
+    stats.currentDate = today;
+    stats.todayUsers.clear();
+    stats.todayMessages = 0;
+  }
+  const idStr = String(chatId);
+  stats.allUsers.add(idStr);
+  stats.todayUsers.add(idStr);
+  if (countMessage) {
+    stats.totalMessages += 1;
+    stats.todayMessages += 1;
+  }
 }
 
 // ---- Ammavan Personality ---------------------------------------------------
@@ -317,16 +350,18 @@ async function sendAudioOnly(chatId, { buffer, isVoice, ext, mimeType }, fallbac
 
 async function handle(msg) {
   const chatId = msg.chat.id;
-  const text = msg.text;
+  const text = msg.text?.trim();
   const media = msg.voice || msg.audio;
 
   if (text?.startsWith("/start")) {
+    recordActivity(chatId, false);
     await tg("sendMessage", {
       chat_id: chatId,
       text: "ആഹാ, എത്തിയോ മക്കളേ! ഞാൻ കുഞ്ഞപ്പൻ അമ്മാവൻ. എന്താ വിശേഷം? ഒരു voice message അയക്കൂ, നമുക്ക് വർത്തമാനം പറയാം!",
     });
     return;
   }
+
   if (text?.startsWith("/reset")) {
     histories.delete(chatId);
     await tg("sendMessage", {
@@ -335,8 +370,42 @@ async function handle(msg) {
     });
     return;
   }
+
+  if (text?.startsWith("/myid")) {
+    await tg("sendMessage", {
+      chat_id: chatId,
+      text: `🆔 Your Telegram ID: ${chatId}`,
+    });
+    return;
+  }
+
+  if (text?.startsWith("/stats") || text?.startsWith("/stat")) {
+    if (ADMIN_CHAT_ID && String(chatId) !== ADMIN_CHAT_ID) {
+      await tg("sendMessage", { chat_id: chatId, text: "ഈ command അഡ്മിന് മാത്രമുള്ളതാണ് മക്കളേ!" });
+      return;
+    }
+    const today = todayIST();
+    if (stats.currentDate !== today) {
+      stats.currentDate = today;
+      stats.todayUsers.clear();
+      stats.todayMessages = 0;
+    }
+    await tg("sendMessage", {
+      chat_id: chatId,
+      text:
+        `📊 കുഞ്ഞപ്പൻ Bot Stats\n\n` +
+        `👥 ആകെ Users (since restart): ${stats.allUsers.size}\n` +
+        `🔥 ഇന്നത്തെ Active Users: ${stats.todayUsers.size}\n` +
+        `💬 ഇന്നത്തെ Messages: ${stats.todayMessages}\n` +
+        `📈 ആകെ Messages: ${stats.totalMessages}\n` +
+        `🕒 Running since: ${stats.startedAt}`,
+    });
+    return;
+  }
+
   if (!text && !media) return;
 
+  recordActivity(chatId, true);
   await tg("sendChatAction", { chat_id: chatId, action: "record_voice" });
 
   let result;
