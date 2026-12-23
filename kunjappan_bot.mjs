@@ -2,23 +2,26 @@
 //
 // Features:
 // - Voice/text in -> Gemini 3.5 Flash-Lite with Live Google Search Grounding + Live IST Time
-// - Voice out ONLY (no text caption) via Google AI Studio Gemini 3.8 Flash TTS (Ludo, friendly style)
-// - Automatic fallback to slower Edge TTS -> Google TTS if Gemini TTS quota is reached
-// - /stats (or /stat) live usage tracker + /myid command
+// - Voice out ONLY (no text caption) via Google AI Studio:
+//     1) gemini-3.8-flash-tts (Ludo, friendly style)
+//     2) gemini-3.8-flash-lite-tts (Ludo, friendly style) + automatic retry on 429/503
+//     3) Slower Edge TTS -> Google TTS (last-resort fallback only)
+// - /stats (or /stat) live usage + Ludo voice hit-rate tracker (auto-persists if /data volume is mounted)
 //
 // Env vars (set in Railway Variables or local .env):
-//   TELEGRAM_TOKEN    from @BotFather
-//   GEMINI_API_KEY    from https://aistudio.google.com/apikey (powers chat, Google Search, AND Ludo voice!)
-//   GEMINI_MODEL      optional, default gemini-3.5-flash-lite
-//   GEMINI_TTS_MODEL  optional, default gemini-3.8-flash-tts
-//   GEMINI_TTS_VOICE  optional, default Ludo
-//   GEMINI_TTS_STYLE  optional, default friendly, warm, expressive, relaxed conversational tone
-//   KUNJAPPAN_VOICE   optional Edge TTS fallback, default ml-IN-MidhunNeural
-//   EDGE_RATE         optional Edge TTS fallback speed, default -18%
-//   ADMIN_CHAT_ID     optional, your Telegram chat ID (from /myid) to restrict /stats to you only
+//   TELEGRAM_TOKEN          from @BotFather
+//   GEMINI_API_KEY          from https://aistudio.google.com/apikey
+//   GEMINI_MODEL            optional, default gemini-3.5-flash-lite
+//   GEMINI_TTS_MODEL        optional, default gemini-3.8-flash-tts
+//   GEMINI_TTS_LITE_MODEL   optional, default gemini-3.8-flash-lite-tts
+//   GEMINI_TTS_VOICE        optional, default Ludo
+//   GEMINI_TTS_STYLE        optional, default friendly, warm, expressive, relaxed conversational tone
+//   KUNJAPPAN_VOICE         optional Edge TTS fallback, default ml-IN-MidhunNeural
+//   EDGE_RATE               optional Edge TTS fallback speed, default -18%
+//   ADMIN_CHAT_ID           optional, your Telegram chat ID (from /myid) to restrict /stats to you only
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -26,12 +29,14 @@ const TG_TOKEN = process.env.TELEGRAM_TOKEN;
 const GEMINI_KEY = process.env.GEMINI_API_KEY;
 const MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
 const TTS_MODEL = process.env.GEMINI_TTS_MODEL || "gemini-3.8-flash-tts";
+const TTS_LITE_MODEL = process.env.GEMINI_TTS_LITE_MODEL || "gemini-3.8-flash-lite-tts";
 const TTS_VOICE = process.env.GEMINI_TTS_VOICE || "Ludo";
 const TTS_STYLE =
   process.env.GEMINI_TTS_STYLE || "friendly, warm, expressive, relaxed conversational tone";
 const VOICE = process.env.KUNJAPPAN_VOICE || "ml-IN-MidhunNeural";
 const EDGE_RATE = process.env.EDGE_RATE || "-18%";
 const ADMIN_CHAT_ID = (process.env.ADMIN_CHAT_ID || "").trim();
+const STATS_FILE = existsSync("/data") ? "/data/stats.json" : "";
 
 if (!TG_TOKEN || !GEMINI_KEY) {
   console.error("TELEGRAM_TOKEN and GEMINI_API_KEY must be set.");
@@ -40,6 +45,8 @@ if (!TG_TOKEN || !GEMINI_KEY) {
 
 const TG = `https://api.telegram.org/bot${TG_TOKEN}`;
 const TG_FILE = `https://api.telegram.org/file/bot${TG_TOKEN}`;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function currentISTString() {
   return new Date().toLocaleString("en-IN", {
@@ -58,15 +65,59 @@ function todayIST() {
   return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
 }
 
-// ---- Live Usage Stats (in-memory, daily counters reset midnight IST) -------
-const stats = {
-  startedAt: currentISTString(),
-  currentDate: todayIST(),
-  allUsers: new Set(),
-  todayUsers: new Set(),
-  totalMessages: 0,
-  todayMessages: 0,
-};
+// ---- Usage Stats (auto-persists to /data/stats.json if Railway Volume exists)
+function loadStats() {
+  const base = {
+    startedAt: currentISTString(),
+    currentDate: todayIST(),
+    allUsers: new Set(),
+    todayUsers: new Set(),
+    totalMessages: 0,
+    todayMessages: 0,
+    ludoReplies: 0,
+    fallbackReplies: 0,
+  };
+  if (STATS_FILE && existsSync(STATS_FILE)) {
+    try {
+      const saved = JSON.parse(readFileSync(STATS_FILE, "utf8"));
+      base.startedAt = saved.startedAt || base.startedAt;
+      base.allUsers = new Set(saved.allUsers || []);
+      base.totalMessages = Number(saved.totalMessages || 0);
+      base.ludoReplies = Number(saved.ludoReplies || 0);
+      base.fallbackReplies = Number(saved.fallbackReplies || 0);
+      if (saved.currentDate === base.currentDate) {
+        base.todayUsers = new Set(saved.todayUsers || []);
+        base.todayMessages = Number(saved.todayMessages || 0);
+      }
+    } catch (e) {
+      console.warn("Could not read saved stats:", e.message);
+    }
+  }
+  return base;
+}
+
+const stats = loadStats();
+
+function saveStats() {
+  if (!STATS_FILE) return;
+  try {
+    writeFileSync(
+      STATS_FILE,
+      JSON.stringify({
+        startedAt: stats.startedAt,
+        currentDate: stats.currentDate,
+        allUsers: [...stats.allUsers],
+        todayUsers: [...stats.todayUsers],
+        totalMessages: stats.totalMessages,
+        todayMessages: stats.todayMessages,
+        ludoReplies: stats.ludoReplies,
+        fallbackReplies: stats.fallbackReplies,
+      })
+    );
+  } catch (e) {
+    console.warn("Could not save stats:", e.message);
+  }
+}
 
 function recordActivity(chatId, countMessage = true) {
   const today = todayIST();
@@ -82,6 +133,7 @@ function recordActivity(chatId, countMessage = true) {
     stats.totalMessages += 1;
     stats.todayMessages += 1;
   }
+  saveStats();
 }
 
 // ---- Ammavan Personality ---------------------------------------------------
@@ -191,8 +243,8 @@ function ensureWav(buf, sampleRate = 24000) {
   return Buffer.concat([header, buf]);
 }
 
-// ---- Gemini 3.8 Flash TTS (Google AI Studio, Ludo voice, friendly style) ---
-async function ttsGemini(spokenText, useStyleMetadata = true) {
+// ---- Gemini 3.8 TTS (Flash + Flash-Lite Ludo smart waterfall) --------------
+async function callGeminiTTS(modelId, spokenText, useStyleMetadata = true) {
   const part = useStyleMetadata
     ? { text: spokenText, speechMetadata: { style: TTS_STYLE } }
     : { text: spokenText };
@@ -212,21 +264,21 @@ async function ttsGemini(spokenText, useStyleMetadata = true) {
   };
 
   const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${TTS_MODEL}:generateContent?key=${GEMINI_KEY}`,
+    `https://generativelanguage.googleapis.com/v1beta/models/${modelId}:generateContent?key=${GEMINI_KEY}`,
     { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
   );
 
   if (!res.ok) {
     const errText = await res.text();
     if (res.status === 400 && useStyleMetadata) {
-      return ttsGemini(spokenText, false);
+      return callGeminiTTS(modelId, spokenText, false);
     }
-    throw new Error(`Gemini TTS ${res.status}: ${errText}`);
+    throw new Error(`${modelId} ${res.status}: ${errText}`);
   }
 
   const json = await res.json();
   const audioPart = json.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
-  if (!audioPart) throw new Error("Gemini TTS returned no audio data");
+  if (!audioPart) throw new Error(`${modelId} returned no audio data`);
 
   const raw = Buffer.from(audioPart.inlineData.data, "base64");
   const mime = (audioPart.inlineData.mimeType || "").toLowerCase();
@@ -236,7 +288,27 @@ async function ttsGemini(spokenText, useStyleMetadata = true) {
   return { buffer: ensureWav(raw), ext: "wav", mimeType: "audio/wav" };
 }
 
-// ---- Fallbacks: msedge-tts -> Google Translate TTS -------------------------
+async function ttsGeminiSmart(spokenText) {
+  const attempts = [
+    { model: TTS_MODEL, delay: 0 },
+    { model: TTS_LITE_MODEL, delay: 1200 },
+    { model: TTS_LITE_MODEL, delay: 2200 },
+  ];
+  let lastErr;
+  for (const step of attempts) {
+    if (step.delay > 0) await sleep(step.delay);
+    try {
+      const audio = await callGeminiTTS(step.model, spokenText, true);
+      return { ...audio, modelUsed: step.model };
+    } catch (e) {
+      lastErr = e;
+      console.warn(`TTS attempt failed (${step.model}):`, e.message.slice(0, 200));
+    }
+  }
+  throw lastErr;
+}
+
+// ---- Last-resort fallbacks: msedge-tts -> Google Translate TTS -------------
 async function ttsEdge(cleanText, dir) {
   const { MsEdgeTTS, OUTPUT_FORMAT } = await import("msedge-tts");
   const tts = new MsEdgeTTS();
@@ -285,10 +357,14 @@ async function makeSpeech(cleanText, spokenText, dir) {
   let engine = "";
 
   try {
-    audio = await ttsGemini(spokenText);
-    engine = `Gemini TTS (${TTS_MODEL}, voice=${TTS_VOICE})`;
+    audio = await ttsGeminiSmart(spokenText);
+    engine = `Gemini TTS (${audio.modelUsed}, voice=${TTS_VOICE})`;
+    stats.ludoReplies += 1;
+    saveStats();
   } catch (e) {
-    console.warn("Gemini TTS failed, falling back to msedge-tts:", e.message);
+    console.warn("All Gemini TTS attempts failed, falling back to msedge-tts:", e.message.slice(0, 200));
+    stats.fallbackReplies += 1;
+    saveStats();
     try {
       audio = await ttsEdge(cleanText, dir);
       engine = `Edge TTS (${VOICE}, rate=${EDGE_RATE})`;
@@ -390,15 +466,18 @@ async function handle(msg) {
       stats.todayUsers.clear();
       stats.todayMessages = 0;
     }
+    const totalVoice = stats.ludoReplies + stats.fallbackReplies;
+    const ludoPct = totalVoice ? Math.round((stats.ludoReplies / totalVoice) * 100) : 100;
     await tg("sendMessage", {
       chat_id: chatId,
       text:
-        `📊 കുഞ്ഞപ്പൻ Bot Stats\n\n` +
-        `👥 ആകെ Users (since restart): ${stats.allUsers.size}\n` +
+        `📊 കുഞ്ഞപ്പൻ Bot Stats (${STATS_FILE ? "All-Time Saved" : "Since Restart"})\n\n` +
+        `👥 ആകെ Users: ${stats.allUsers.size}\n` +
         `🔥 ഇന്നത്തെ Active Users: ${stats.todayUsers.size}\n` +
         `💬 ഇന്നത്തെ Messages: ${stats.todayMessages}\n` +
         `📈 ആകെ Messages: ${stats.totalMessages}\n` +
-        `🕒 Running since: ${stats.startedAt}`,
+        `🎙️ Ludo Voice Rate: ${ludoPct}% (${stats.ludoReplies} Ludo / ${stats.fallbackReplies} fallback)\n` +
+        `🕒 Tracking since: ${stats.startedAt}`,
     });
     return;
   }
@@ -427,7 +506,9 @@ async function handle(msg) {
 }
 
 async function main() {
-  console.log(`കുഞ്ഞപ്പൻ അമ്മാവൻ ready (Chat: ${MODEL} + Google Search | Voice: ${TTS_MODEL} / ${TTS_VOICE}). Ctrl+C to stop.`);
+  console.log(
+    `കുഞ്ഞപ്പൻ അമ്മാവൻ ready (Chat: ${MODEL} + Google Search | Voice: ${TTS_MODEL} -> ${TTS_LITE_MODEL} [${TTS_VOICE}] | Stats: ${STATS_FILE || "memory"}). Ctrl+C to stop.`
+  );
   let offset;
   for (;;) {
     try {
